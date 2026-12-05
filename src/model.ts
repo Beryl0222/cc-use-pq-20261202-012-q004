@@ -152,6 +152,14 @@ export interface DraftRevision {
   report: AnalysisReport;
   createdAt: string;
   decisions: Decision[];
+  /** 生成该版本报告所使用的登记规则版本；旧数据可能缺失，此时按报告中的 glossaryVersion 回退匹配。 */
+  ruleId?: string;
+  /** 该版本由哪一条词表影响复查记录触发重新复核。 */
+  impactRef?: {
+    recordId: string;
+    targetRuleId: string;
+    pinnedVersion: number;
+  };
 }
 
 export interface Publication {
@@ -176,11 +184,168 @@ export interface CaptionDocument {
   updatedAt: string;
 }
 
+/** 一次登记的规则版本：完整词表 + 对应商品目录，长期保存在状态中，供旧文案按原规则复算。 */
+export interface RulePackRecord {
+  id: string;
+  glossaryVersion: string;
+  fingerprint: string;
+  glossary: Glossary;
+  catalog: CatalogEntry[];
+  note?: string;
+  registeredAt: string;
+}
+
+export type ImpactSide = 'source' | 'target';
+
+export interface MentionRef {
+  start: number;
+  end: number;
+  text: string;
+  concept: string;
+}
+
+export interface AmbiguityRef {
+  start: number;
+  end: number;
+  text: string;
+  concepts: string[];
+}
+
+export type ImpactChangeKind =
+  | 'mention-added'
+  | 'mention-removed'
+  | 'concept-changed'
+  | 'span-extended-mask'
+  | 'span-shrunk'
+  | 'span-realigned'
+  | 'ambiguity-added'
+  | 'ambiguity-removed'
+  | 'ambiguity-concepts-changed'
+  | 'correspondence-added'
+  | 'correspondence-removed';
+
+export interface ImpactChange {
+  id: string;
+  kind: ImpactChangeKind;
+  side: ImpactSide | 'alignment';
+  severity: 'info' | 'review' | 'blocking';
+  /** 是否改变了该文案具体提及的语义解释；false 表示仅写法/位置变化或新增无关识别。 */
+  semantic: boolean;
+  title: string;
+  detail: string;
+  oldMention?: MentionRef;
+  newMention?: MentionRef;
+  oldAmbiguity?: AmbiguityRef;
+  newAmbiguity?: AmbiguityRef;
+  sourceQuotes: string[];
+  targetQuotes: string[];
+  related: string[];
+}
+
+export interface CorrespondenceChange {
+  id: string;
+  kind: 'pairing-added' | 'pairing-removed' | 'alignment-restructured';
+  description: string;
+  source?: MentionRef;
+  target?: MentionRef;
+}
+
+export type ImpactClassification =
+  | 'recognition-unchanged'
+  | 'synonym-recognition-added'
+  | 'mention-added'
+  | 'mention-removed'
+  | 'concept-reassigned'
+  | 'longest-form-mask'
+  | 'ambiguity-introduced'
+  | 'correspondence-changed'
+  | 'mixed-semantic-change';
+
+export type ImpactDisposition =
+  | 'rechecked'
+  | 'republished'
+  | 'accepted-risk'
+  | 'rewritten';
+
+export interface ImpactHandling {
+  disposition: ImpactDisposition;
+  reviewer: string;
+  note: string;
+  at: string;
+  /** 处理时文案的当前版本（重新复核产生的新版本）。 */
+  documentVersion?: number;
+  /** 若已重新发布，对应的发布版本号。 */
+  publicationVersion?: number;
+}
+
+/** 一条文案在某个被固定的文案版本上、从基线规则到目标规则的语义影响核验记录。 */
+export interface ImpactRecord {
+  id: string;
+  batchId?: string;
+  documentId: string;
+  /** 复查所依据的文案版本，恢复操作必须与此一致。 */
+  documentVersion: number;
+  /** 该版本当时使用的规则；缺失时由 baselineGlossaryVersion 回退匹配。 */
+  baselineRuleId?: string;
+  baselineGlossaryVersion: string;
+  targetRuleId: string;
+  targetGlossaryVersion: string;
+  scope: 'current' | 'published';
+  classification: ImpactClassification;
+  requiresAction: boolean;
+  changes: ImpactChange[];
+  correspondence: CorrespondenceChange[];
+  messages: string[];
+  /** 新词表下对同一原文重新核验的报告指纹与问题摘要（即使识别结果完全不变也会记录）。 */
+  verification: {
+    fingerprint: string;
+    glossaryVersion: string;
+    analyzedAt: string;
+    blockingCodes: string[];
+    warningCodes: string[];
+    findingCount: number;
+  };
+  createdAt: string;
+  computedAt: string;
+  /** 同一文案出现更新版本后，旧钉住记录被标记为过期，不能再代表当前复查结论。 */
+  stale?: boolean;
+  staleReason?: string;
+  handling?: ImpactHandling;
+}
+
+export type ImpactItemStatus = 'pending' | 'done' | 'drifted';
+
+export interface ImpactBatchItem {
+  documentId: string;
+  /** 建批时钉住的文案版本。 */
+  pinnedVersion: number;
+  status: ImpactItemStatus;
+  recordId?: string;
+  /** 处理时发现文案已被编辑，记录实际计算的版本。 */
+  currentVersion?: number;
+  drift?: { pinnedVersion: number; currentVersion: number; at: string };
+}
+
+export interface ImpactBatch {
+  id: string;
+  targetRuleId: string;
+  createdAt: string;
+  status: 'running' | 'completed';
+  items: ImpactBatchItem[];
+}
+
 export interface State {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   sequence: number;
   documents: CaptionDocument[];
+  rules: RulePackRecord[];
+  impactBatches: ImpactBatch[];
+  impactRecords: ImpactRecord[];
+  /** 新编辑/重新复核默认使用的规则版本。 */
+  activeRuleId?: string;
 }
+
+export type AuditKind = 'document' | 'system';
 
 export interface AuditEntry {
   sequence: number;
@@ -188,6 +353,7 @@ export interface AuditEntry {
   documentId: string;
   version: number;
   time: string;
+  kind?: AuditKind;
 }
 
 export class DomainError extends Error {
@@ -199,6 +365,9 @@ export class DomainError extends Error {
     this.name = 'DomainError';
   }
 }
+
+/** 词表登记、影响批次等不隶属于单篇文案的审计事件使用的保留编号。 */
+export const SYSTEM_AUDIT_DOCUMENT = '@system';
 
 export function fail(code: string, message: string): never {
   throw new DomainError(code, message);

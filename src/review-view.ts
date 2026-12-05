@@ -1,6 +1,7 @@
 import {
   type CaptionDocument, type AnalysisReport, type SegmentAnalysis,
   type Span, type Finding, type Quantity, type Publication,
+  type ImpactRecord,
   contains, compareSpans, fail,
 } from './model.js';
 import { excerpt } from './text.js';
@@ -163,10 +164,23 @@ export interface ProductSummary {
   published: number;
   blocking: number;
   unreviewedWarnings: number;
+  impactAction: number;
+  impactVerified: number;
 }
 
-export function inventory(documents: CaptionDocument[]): ProductSummary[] {
+export function inventory(documents: CaptionDocument[], records: ImpactRecord[] = []): ProductSummary[] {
   const result = new Map<string, ProductSummary>();
+  const currentByDoc = new Map<string, ImpactRecord>();
+  for (const record of records) {
+    const doc = documents.find(item => item.id === record.documentId);
+    if (!doc || record.stale || record.documentVersion !== doc.revision.version) {
+      continue;
+    }
+    const existing = currentByDoc.get(record.documentId);
+    if (!existing || record.computedAt.localeCompare(existing.computedAt) > 0) {
+      currentByDoc.set(record.documentId, record);
+    }
+  }
   for (const doc of documents) {
     const { productId } = doc.revision.caption;
     let total = result.get(productId);
@@ -179,6 +193,8 @@ export function inventory(documents: CaptionDocument[]): ProductSummary[] {
         published: 0,
         blocking: 0,
         unreviewedWarnings: 0,
+        impactAction: 0,
+        impactVerified: 0,
       };
       result.set(productId, total);
     }
@@ -199,6 +215,14 @@ export function inventory(documents: CaptionDocument[]): ProductSummary[] {
         total.blocking++;
       } else {
         total.unreviewedWarnings++;
+      }
+    }
+    const impact = currentByDoc.get(doc.id);
+    if (impact) {
+      if (impact.requiresAction && !impact.handling) {
+        total.impactAction++;
+      } else if (!impact.requiresAction) {
+        total.impactVerified++;
       }
     }
   }
@@ -248,3 +272,101 @@ export function exportPublications(rows: ExportRow[]): string {
   }
   return content.join('\r\n') + '\r\n';
 }
+
+export interface RiskRow {
+  documentId: string;
+  productId: string;
+  status: string;
+  pinnedVersion: number;
+  baselineRule: string;
+  targetRule: string;
+  classification: string;
+  requiresAction: boolean;
+  changeCount: number;
+  blockingCodes: string;
+  handling: string;
+  summary: string;
+}
+
+/** 当前仍需处理的词表语义影响（旧钉住记录与已处理记录默认排除）。 */
+export function riskIndex(documents: CaptionDocument[], records: ImpactRecord[]): RiskRow[] {
+  const docById = new Map(documents.map(doc => [doc.id, doc]));
+  return records
+    .filter(record => {
+      const doc = docById.get(record.documentId);
+      return doc && !record.stale && record.documentVersion === doc.revision.version
+        && record.requiresAction && !record.handling;
+    })
+    .map(record => {
+      const doc = docById.get(record.documentId)!;
+      return {
+        documentId: record.documentId,
+        productId: doc.revision.caption.productId,
+        status: doc.status,
+        pinnedVersion: record.documentVersion,
+        baselineRule: record.baselineRuleId ?? record.baselineGlossaryVersion,
+        targetRule: record.targetRuleId,
+        classification: record.classification,
+        requiresAction: record.requiresAction,
+        changeCount: record.changes.length + record.correspondence.length,
+        blockingCodes: record.verification.blockingCodes.join('|'),
+        handling: '',
+        summary: record.messages[0] ?? record.classification,
+      };
+    })
+    .sort((a, b) => a.productId.localeCompare(b.productId) || a.documentId.localeCompare(b.documentId));
+}
+
+export interface HandlingRow {
+  documentId: string;
+  productId: string;
+  pinnedVersion: number;
+  targetRule: string;
+  classification: string;
+  disposition: string;
+  reviewer: string;
+  note: string;
+  handledAt: string;
+  documentVersion: number | string;
+  publicationVersion: number | string;
+}
+
+/** 影响复查的处理结果（含自动回写的重新发布）。 */
+export function handlingIndex(documents: CaptionDocument[], records: ImpactRecord[]): HandlingRow[] {
+  const docById = new Map(documents.map(doc => [doc.id, doc]));
+  return records
+    .filter(record => record.handling)
+    .map(record => ({
+      documentId: record.documentId,
+      productId: docById.get(record.documentId)?.revision.caption.productId ?? '',
+      pinnedVersion: record.documentVersion,
+      targetRule: record.targetRuleId,
+      classification: record.classification,
+      disposition: record.handling!.disposition,
+      reviewer: record.handling!.reviewer,
+      note: record.handling!.note,
+      handledAt: record.handling!.at,
+      documentVersion: record.handling!.documentVersion ?? '',
+      publicationVersion: record.handling!.publicationVersion ?? '',
+    }))
+    .sort((a, b) => b.handledAt.localeCompare(a.handledAt) || a.documentId.localeCompare(b.documentId));
+}
+
+export function exportTable(rows: readonly unknown[], keys: string[]): string {
+  const content = [keys.join(',')];
+  for (const row of rows) {
+    const record = (row ?? {}) as Record<string, unknown>;
+    content.push(keys.map(key => csvCell(String(record[key] ?? ''))).join(','));
+  }
+  return content.join('\r\n') + '\r\n';
+}
+
+export const riskExportKeys: (keyof RiskRow)[] = [
+  'documentId', 'productId', 'status', 'pinnedVersion', 'baselineRule', 'targetRule',
+  'classification', 'requiresAction', 'changeCount', 'blockingCodes', 'handling', 'summary',
+];
+
+export const handlingExportKeys: (keyof HandlingRow)[] = [
+  'documentId', 'productId', 'pinnedVersion', 'targetRule', 'classification',
+  'disposition', 'reviewer', 'note', 'handledAt', 'documentVersion', 'publicationVersion',
+];

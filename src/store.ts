@@ -6,7 +6,8 @@ import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   type AuditEntry, type CaptionDocument, type State, type DraftRevision,
-  fail,
+  type ImpactBatch, type ImpactRecord, type RulePackRecord,
+  SYSTEM_AUDIT_DOCUMENT, fail,
 } from './model.js';
 import { digest } from './signature.js';
 
@@ -32,13 +33,33 @@ export interface Mutation<T> {
   documentId: string;
   version: number;
   time: string;
+  kind?: AuditEntry['kind'];
 }
 
 function empty(): Journal {
   return {
-    state: { schemaVersion: 1, sequence: 0, documents: [] },
+    state: {
+      schemaVersion: 2, sequence: 0, documents: [],
+      rules: [], impactBatches: [], impactRecords: [],
+    },
     events: [],
   };
+}
+
+/** 旧状态惰性升级：不重写历史文案与报告，只补齐新集合。 */
+function migrateState(state: State): void {
+  if (state.schemaVersion === 1) {
+    state.schemaVersion = 2;
+  }
+  if (!Array.isArray(state.rules)) {
+    state.rules = [];
+  }
+  if (!Array.isArray(state.impactBatches)) {
+    state.impactBatches = [];
+  }
+  if (!Array.isArray(state.impactRecords)) {
+    state.impactRecords = [];
+  }
 }
 
 function errno(error: unknown): string {
@@ -105,10 +126,51 @@ function assertDocument(doc: CaptionDocument): void {
   }
 }
 
+function assertRulePack(rule: RulePackRecord): void {
+  if (!rule || typeof rule.id !== 'string' || typeof rule.glossaryVersion !== 'string'
+    || typeof rule.fingerprint !== 'string' || !rule.glossary || !Array.isArray(rule.glossary.concepts)
+    || !Array.isArray(rule.catalog) || typeof rule.registeredAt !== 'string') {
+    fail('CORRUPT_STATE', '登记的规则版本结构无效');
+  }
+}
+
+function assertImpactRecord(record: ImpactRecord, documentIds: Set<string>, ruleIds: Set<string>): void {
+  if (!record || typeof record.id !== 'string' || !documentIds.has(record.documentId)
+    || !Number.isSafeInteger(record.documentVersion) || record.documentVersion < 1
+    || !ruleIds.has(record.targetRuleId) || !Array.isArray(record.changes)
+    || !Array.isArray(record.correspondence) || !record.verification
+    || typeof record.requiresAction !== 'boolean') {
+    fail('CORRUPT_STATE', '词表影响复查记录结构无效');
+  }
+}
+
+function assertImpactBatch(batch: ImpactBatch, ruleIds: Set<string>): void {
+  if (!batch || typeof batch.id !== 'string' || !ruleIds.has(batch.targetRuleId)
+    || !Array.isArray(batch.items) || !['running', 'completed'].includes(batch.status)) {
+    fail('CORRUPT_STATE', '影响复查批次结构无效');
+  }
+  const seen = new Set<string>();
+  for (const item of batch.items) {
+    if (!item || typeof item.documentId !== 'string' || !Number.isSafeInteger(item.pinnedVersion)
+      || !['pending', 'done', 'drifted'].includes(item.status) || seen.has(item.documentId)) {
+      fail('CORRUPT_STATE', '影响复查批次条目结构无效');
+    }
+    seen.add(item.documentId);
+  }
+}
+
 function validate(journal: Journal): void {
-  if (!journal || !journal.state || journal.state.schemaVersion !== 1 ||
+  if (!journal || !journal.state ||
       !Array.isArray(journal.state.documents) || !Array.isArray(journal.events) ||
       !isInteger(journal.state.sequence) || journal.state.sequence !== journal.events.length) {
+    fail('CORRUPT_STATE', '持久化版本、序号或记录清单无效');
+  }
+  // 旧版本状态先惰性补齐新集合并升级版本号，再做结构校验。
+  migrateState(journal.state);
+  if (![1, 2].includes(journal.state.schemaVersion) ||
+      !Array.isArray(journal.state.rules) ||
+      !Array.isArray(journal.state.impactBatches) ||
+      !Array.isArray(journal.state.impactRecords)) {
     fail('CORRUPT_STATE', '持久化版本、序号或记录清单无效');
   }
   const ids = new Set<string>();
@@ -119,9 +181,40 @@ function validate(journal: Journal): void {
     }
     ids.add(doc.id);
   }
+  const ruleIds = new Set<string>();
+  for (const rule of journal.state.rules) {
+    assertRulePack(rule);
+    if (ruleIds.has(rule.id)) {
+      fail('CORRUPT_STATE', '出现重复规则版本编号');
+    }
+    ruleIds.add(rule.id);
+  }
+  if (journal.state.activeRuleId !== undefined && !ruleIds.has(journal.state.activeRuleId)) {
+    fail('CORRUPT_STATE', '当前规则版本未登记');
+  }
+  const recordIds = new Set<string>();
+  for (const record of journal.state.impactRecords) {
+    assertImpactRecord(record, ids, ruleIds);
+    if (recordIds.has(record.id)) {
+      fail('CORRUPT_STATE', '出现重复影响复查记录');
+    }
+    recordIds.add(record.id);
+  }
+  for (const batch of journal.state.impactBatches) {
+    assertImpactBatch(batch, ruleIds);
+    for (const item of batch.items) {
+      if (!ids.has(item.documentId)) {
+        fail('CORRUPT_STATE', '复查批次引用未知文案');
+      }
+      if (item.recordId !== undefined && !recordIds.has(item.recordId)) {
+        fail('CORRUPT_STATE', '复查批次引用未知影响记录');
+      }
+    }
+  }
   for (let i = 0; i < journal.events.length; i++) {
     const event = journal.events[i];
-    if (event.sequence !== i + 1 || !ids.has(event.documentId) || !isInteger(event.version)) {
+    const systemEvent = event.kind === 'system' && event.documentId === SYSTEM_AUDIT_DOCUMENT;
+    if (event.sequence !== i + 1 || (!ids.has(event.documentId) && !systemEvent) || !isInteger(event.version)) {
       fail('CORRUPT_STATE', '审计流水不连续或引用未知文案');
     }
   }
@@ -274,6 +367,7 @@ export class Store {
         documentId: result.documentId,
         version: result.version,
         time: result.time,
+        ...(result.kind ? { kind: result.kind } : {}),
       });
       this.persist(journal);
       return structuredClone(result.output);
